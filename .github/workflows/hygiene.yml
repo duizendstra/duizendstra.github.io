@@ -1,7 +1,7 @@
 name: Hygiene
 
 # The floor every jdu-* repo shares: Conventional Commits and a credential scan
-# over the added lines of a pull request. Language-agnostic on purpose — a repo
+# over the added lines and the message of every commit. Language-agnostic on purpose — a repo
 # that is nine markdown files gets the same gate as one that is thirty Go files,
 # because neither of these two checks is about a language.
 #
@@ -55,11 +55,16 @@ jobs:
           # after a force-push or a prune. Both fall back to HEAD's parent, and
           # a root commit falls back to the empty tree, so this always resolves
           # to something scannable rather than to an empty range that passes.
+          #
+          # `range` is for the secret scan. Without a usable base it is the whole
+          # history: HEAD^ would leave every commit but the last one unread.
           base="${{ github.event.pull_request.base.sha }}"
           [ -n "$base" ] || base="${{ github.event.before }}"
+          range="$base..HEAD"
           if [ -z "$base" ] \
              || [ "$base" = "0000000000000000000000000000000000000000" ] \
              || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            range=HEAD
             if git rev-parse -q --verify HEAD^ >/dev/null; then
               base=$(git rev-parse HEAD^)
               echo "No usable base — falling back to HEAD^ ($base)."
@@ -69,6 +74,7 @@ jobs:
             fi
           fi
           echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "range=$range" >> "$GITHUB_OUTPUT"
       - name: Conventional Commits
         run: |
           base="${{ steps.range.outputs.base }}"
@@ -84,19 +90,82 @@ jobs:
             fi
           done
           exit $bad
-      - name: Secret scan (added lines)
+      - name: Secret scan (each commit and its message)
         run: |
-          base="${{ steps.range.outputs.base }}"
-          added=$(git diff "$base" HEAD | grep -E '^\+' || true)
-          # -{5} instead of five literal dashes so this never matches itself.
-          if printf '%s\n' "$added" | grep -qE 'gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{36,}|AIza[A-Za-z0-9_-]{35}|AKIA[A-Z0-9]{16}|-{5}BEGIN.*PRIVATE KEY'; then
-            echo "🔑 Potential credential in the diff."
-            exit 1
-          fi
+          # Commit by commit, not the net difference: we land by fast-forward, so
+          # a key that one commit adds and a later one removes stays in the history
+          # of main (jdu-rig#299). A git command that fails ends the step red.
+          #
+          # The same kinds as .githooks/pre-commit: change the two together. Each
+          # pattern has a bracket after its prefix, and -{5} stands for five
+          # literal dashes, so that this file never matches itself.
+          #
+          # Anthropic, Slack and `sk-proj-` want a digit, so that a placeholder is
+          # not a key: every real one is long and holds one. xoxd- is another
+          # kind of text, with `%`, `/`, `+` and `=`: it is a key when no hyphen
+          # breaks its first ten characters, or when a digit or one of those four
+          # stands in it, so that `xoxd-your-cookie-here` is not. The old OpenAI
+          # form, `sk-` alone, wants the mark T3BlbkFJ, or before it a written escape
+          # (\n, \u003d, %3D) or no letter or digit: `task-` and a SHA is not a key.
+          # A refresh token can have its slashes escaped, as JSON may write them,
+          # or as %2F, as a web address does. ⚠ A word of 16 capitals after ASIA does
+          # alarm. One real key in about 28 has no digit there, and a false alarm is
+          # loud where a miss is not. ⚠ So does a longer name that holds `sk-admin-`,
+          # `sk-proj-` or `sk-svcacct-` and then a digit, such as
+          # `task-admin-2-` and more words. Kept: a key can be glued to a letter,
+          # and a rule that wants no letter before it would miss that key.
+          keys='gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{36,}'
+          keys="$keys|AIza[A-Za-z0-9_-]{35}|GOCSPX-[A-Za-z0-9_-]{20,}"
+          keys="$keys|ya29\.[A-Za-z0-9._-]{20,}|1(\\\\?/|%2[Ff]){2}0[A-Za-z0-9_-]{30,}"
+          keys="$keys|A[KS]IA[A-Z0-9]{16}|-{5}BEGIN.*PRIVATE KEY"
+          keys="$keys|sk-ant-[A-Za-z_-]*[0-9][A-Za-z0-9_-]{20,}|sk-or-v[0-9]+-[A-Za-z0-9]{32,}"
+          keys="$keys|sk-(proj|svcacct|admin)-[A-Za-z_-]*[0-9][A-Za-z0-9_-]{20,}"
+          keys="$keys|sk-[A-Za-z0-9_-]{20,}T3BlbkFJ"
+          keys="$keys|(^|[^A-Za-z0-9]|\\\\([nrt]|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2})sk-[A-Za-z0-9]{40,}"
+          keys="$keys|pul-[a-f0-9]{40}|xoxd-([A-Za-z0-9%/+=]{10,}|[A-Za-z-]*[0-9%/+=][A-Za-z0-9%/+=-]{9,})"
+          keys="$keys|xox[a-ce-z]-[A-Za-z-]*[0-9][A-Za-z0-9-]{9,}|xapp-[0-9]-[A-Za-z-]*[0-9][A-Za-z0-9-]{19,}"
+          # grep says 1 for "not there" and 2 for "I could not look": 2 is red too.
+          has() {
+            LC_ALL=C grep -aqE -e "$1" "$2" && return 0
+            [ $? -eq 1 ] && return 1
+            echo "❌ grep failed: nothing was read."
+            exit 2
+          }
+
+          tmp=$(mktemp -d)
+          bad=0
+          git rev-list "${{ steps.range.outputs.range }}" > "$tmp/shas"
+          while read -r sha; do
+            git log -1 --format=%B "$sha" > "$tmp/message"
+            # -m reads a merge commit against each parent: plain `git log -p` shows
+            # nothing there, and --cc skips a binary file. ⚠ So a branch that merges
+            # main is red for a match that main already held. Kept: a merge read
+            # against its first parent only would leave a hole. --text and
+            # --no-textconv: no binary file and no .gitattributes hides a line.
+            git show --format= -m -U0 --text --no-textconv --no-ext-diff --no-color "$sha" > "$tmp/patch"
+            LC_ALL=C grep -aE '^\+' "$tmp/patch" > "$tmp/added" || [ $? -eq 1 ]
+            cat "$tmp/added" >> "$tmp/all"
+            # Never print the line: this log is a second place for the key.
+            if has "$keys" "$tmp/message"; then
+              echo "🔑 Potential credential in the message of commit $sha."
+              bad=1
+            fi
+            if has "$keys" "$tmp/added"; then
+              echo "🔑 Potential credential in a line that commit $sha adds."
+              bad=1
+            fi
+          done < "$tmp/shas"
+          echo "Commits read: $(wc -l < "$tmp/shas" | tr -d ' ')."
           # Two markers, not one. A service-account key adds the type line AND a
           # private_key field; prose that quotes the type line adds only the one.
-          if printf '%s\n' "$added" | grep -qE '"type"[[:space:]]*:[[:space:]]*"service_account"' \
-             && printf '%s\n' "$added" | grep -qE '"private_key"[[:space:]]*:'; then
-            echo "🔑 GCP service-account key in the diff."
-            exit 1
+          # Over all commits together: two of them can each add one half.
+          touch "$tmp/all"
+          if has '"type"[[:space:]]*:[[:space:]]*"service_account"' "$tmp/all" \
+             && has '"private_key"[[:space:]]*:' "$tmp/all"; then
+            echo "🔑 GCP service-account key in the added lines."
+            bad=1
           fi
+          if [ "$bad" -ne 0 ]; then
+            echo "Revoke the key first. A later commit does not take it out of the history."
+          fi
+          exit $bad

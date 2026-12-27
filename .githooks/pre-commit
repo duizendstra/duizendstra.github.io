@@ -11,7 +11,7 @@
 # a commit happens far more often than a push and a slow gate is a gate people
 # learn to skip.
 #
-# Everything here reads the INDEX — `git show ":$f"`, not `cat "$f"`. Staged
+# Everything here reads the INDEX — `git show ":0:$f"`, not `cat "$f"`. Staged
 # content and disk are not the same bytes, and the index is what is about to
 # become a commit.
 #
@@ -23,14 +23,54 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 TMP=$(mktemp)
-trap 'rm -f "$TMP"' EXIT
+LIST=$(mktemp)
+NAMES=$(mktemp)
+trap 'rm -f "$TMP" "$LIST" "$NAMES"' EXIT
 
 fail=0
 
-# -z keeps filenames with spaces intact; newlines in filenames are unsupported.
+# has NAME PATTERN: does the staged text of $file, in $TMP, hold the pattern?
+# grep says 1 for "not there" and 2 for "I could not look": 2 refuses the commit.
+has() {
+  LC_ALL=C grep -aqE -e "$2" "$TMP" && return 0
+  [ $? -eq 1 ] && return 1
+  printf '❌ grep failed, not scanned for %s: %s\n' "$1" "$file"; fail=1
+  return 1
+}
+
+# key NAME PATTERN: refuse $file when it holds the pattern.
+key() {
+  if has "$1" "$2"; then
+    printf '🔑 %s in: %s\n' "$1" "$file"; fail=1
+  fi
+}
+
+# What cannot be read is refused, never skipped. The list goes to a file and each
+# step is its own command: a pipe or a heredoc hides the exit status of git.
+unread() {
+  printf '❌ Commit refused, %s\n' "$1"
+  exit 1
+}
+git diff --cached --name-only -z --diff-filter=d > "$LIST" \
+  || unread 'nothing was scanned: git diff could not list the staged files.'
+# The names are read one per line, so a name that holds a line break would fall
+# in two.
+LC_ALL=C tr -dc '\n' < "$LIST" > "$NAMES" || unread 'nothing was scanned: tr could not read the list.'
+[ ! -s "$NAMES" ] \
+  || unread 'nothing was scanned: a staged file name holds a line break. Rename that file.'
+LC_ALL=C tr '\0' '\n' < "$LIST" > "$NAMES" || unread 'nothing was scanned: tr could not read the list.'
+
 while IFS= read -r file; do
   [ -n "$file" ] || continue
-  git show ":$file" > "$TMP" 2>/dev/null || continue
+  # :0: names the staged version. Without it a file named 0:x reads as the file x.
+  if ! git show ":0:$file" > "$TMP" 2>/dev/null; then
+    # A submodule is no file: its commit is in the other repository.
+    case "$(git --literal-pathspecs ls-files --stage -- "$file")" in
+      "160000 "*) continue ;;
+    esac
+    printf '❌ git show failed, could not read the staged file: %s\n' "$file"; fail=1
+    continue
+  fi
 
   # --- 1. Formatting: staged .go files must be gofmt-clean ---
   case "$file" in
@@ -48,34 +88,34 @@ while IFS= read -r file; do
   #
   # Token PREFIXES only. This catches a pasted credential; it does not catch a
   # billing account, an org id, a hostname or a customer name.
-  if grep -qE 'gh[pousr]_[A-Za-z0-9]{36,}' "$TMP"; then
-    printf '🔑 GitHub token in: %s\n' "$file"; fail=1
-  fi
-  if grep -qE 'github_pat_[A-Za-z0-9_]{36,}' "$TMP"; then
-    printf '🔑 GitHub fine-grained PAT in: %s\n' "$file"; fail=1
-  fi
-  if grep -qE 'AIza[A-Za-z0-9_-]{35}' "$TMP"; then
-    printf '🔑 Google API key in: %s\n' "$file"; fail=1
-  fi
-  if grep -qE 'AKIA[A-Z0-9]{16}' "$TMP"; then
-    printf '🔑 AWS access key in: %s\n' "$file"; fail=1
-  fi
-  # -{5} rather than five literal dashes so this script never matches itself.
-  # Keep that property when extending the list.
-  if grep -qE -- '-{5}BEGIN.*PRIVATE KEY' "$TMP"; then
-    printf '🔑 Private key in: %s\n' "$file"; fail=1
-  fi
+  # The same kinds as the secret scan of .github/workflows/hygiene.yml: change
+  # the two together. Each pattern has a bracket after its prefix, and -{5}
+  # stands for five literal dashes, so that this script never matches itself.
+  # Keep that property when extending the list. Why a pattern wants a digit, or
+  # something before it, and which false alarms are kept, is said there.
+  key 'GitHub token'               'gh[pousr]_[A-Za-z0-9]{36,}'
+  key 'GitHub fine-grained PAT'    'github_pat_[A-Za-z0-9_]{36,}'
+  key 'Google API key'             'AIza[A-Za-z0-9_-]{35}'
+  key 'Google OAuth client secret' 'GOCSPX-[A-Za-z0-9_-]{20,}'
+  key 'Google OAuth access token'  'ya29\.[A-Za-z0-9._-]{20,}'
+  key 'Google OAuth refresh token' '1(\\?/|%2[Ff]){2}0[A-Za-z0-9_-]{30,}'
+  key 'AWS access key'             'A[KS]IA[A-Z0-9]{16}'
+  key 'Private key'                '-{5}BEGIN.*PRIVATE KEY'
+  key 'Anthropic key'              'sk-ant-[A-Za-z_-]*[0-9][A-Za-z0-9_-]{20,}'
+  key 'OpenRouter key'             'sk-or-v[0-9]+-[A-Za-z0-9]{32,}'
+  key 'OpenAI key'                 'sk-(proj|svcacct|admin)-[A-Za-z_-]*[0-9][A-Za-z0-9_-]{20,}'
+  key 'OpenAI key, old form'       'sk-[A-Za-z0-9_-]{20,}T3BlbkFJ|(^|[^A-Za-z0-9]|\\([nrt]|u[0-9A-Fa-f]{4})|%[0-9A-Fa-f]{2})sk-[A-Za-z0-9]{40,}'
+  key 'Pulumi token'               'pul-[a-f0-9]{40}'
+  key 'Slack token'                'xoxd-([A-Za-z0-9%/+=]{10,}|[A-Za-z-]*[0-9%/+=][A-Za-z0-9%/+=-]{9,})|xox[a-ce-z]-[A-Za-z-]*[0-9][A-Za-z0-9-]{9,}|xapp-[0-9]-[A-Za-z-]*[0-9][A-Za-z0-9-]{19,}'
   # Two markers, not one. A real key file carries the type line AND a
   # private_key field; a document that merely quotes the type line does not.
   # Measured 2026-09-20 rather than reasoned: the single-pattern form refused
   # the canon ruling that describes this hook, on its own first commit.
-  if grep -qE '"type"[[:space:]]*:[[:space:]]*"service_account"' "$TMP" \
-     && grep -qE '"private_key"[[:space:]]*:' "$TMP"; then
+  if has 'GCP service-account key' '"type"[[:space:]]*:[[:space:]]*"service_account"' \
+     && has 'GCP service-account key' '"private_key"[[:space:]]*:'; then
     printf '🔑 GCP service-account key in: %s\n' "$file"; fail=1
   fi
-done <<EOF
-$(git diff --cached --name-only -z --diff-filter=ACM | tr '\0' '\n')
-EOF
+done < "$NAMES"
 
 if [ "$fail" -ne 0 ]; then
   echo ""
